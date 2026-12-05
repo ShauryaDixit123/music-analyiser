@@ -8,9 +8,37 @@
   --accent: #6d8bff;
   --accent-soft: rgba(109, 139, 255, 0.16);
   --error: #ff7a7a;
+  --axis: #7c8496;
+  --plot-bg: #07090d;
+  --plot-bg-2: #101318;
+  --live: #ff5a6e;
+  --live-text: #ff8a98;
+  --live-soft: rgba(255, 90, 110, 0.12);
+  --glow: #182033;
+  color-scheme: dark;
   --radius: 14px;
   --font: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
   --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+}
+
+[data-theme="light"] {
+  --bg: #f5f7fb;
+  --bg-elevated: #ffffff;
+  --bg-input: #eef1f6;
+  --border: #dde2ea;
+  --text: #141a26;
+  --text-muted: #5b6375;
+  --accent: #3d5df5;
+  --accent-soft: rgba(61, 93, 245, 0.1);
+  --error: #c62f3c;
+  --axis: #6a7284;
+  --plot-bg: #ffffff;
+  --plot-bg-2: #fbfcfe;
+  --live: #d7334a;
+  --live-text: #c02a40;
+  --live-soft: rgba(215, 51, 74, 0.08);
+  --glow: #e4ebff;
+  color-scheme: light;
 }
 
 * {
@@ -25,7 +53,7 @@ body {
 }
 
 body {
-  background: radial-gradient(1200px 600px at 15% -10%, #182033 0%, transparent 60%), var(--bg);
+  background: radial-gradient(1200px 600px at 15% -10%, var(--glow) 0%, transparent 60%), var(--bg);
   color: var(--text);
   font-family: var(--font);
   font-size: 15px;

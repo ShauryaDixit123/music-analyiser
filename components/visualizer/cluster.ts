@@ -1,5 +1,7 @@
 /**
- * Unsupervised clean-up of a whole-track spectrogram with k-means.
+ * Unsupervised clean-up of a whole-track spectrogram. The frequency-grouping
+ * step is pluggable (see cluster1d.ts): k-means, Gaussian mixture, mean-shift,
+ * DBSCAN or agglomerative clustering all run on the same prepared input.
  *
  * 0. Prominence: each cell's level minus a local baseline — the typical level of
  *    nearby frequencies (removes broadband hiss) or the median level of that
@@ -22,6 +24,11 @@
  */
 
 import { hzAt, MAX_HZ, MIN_HZ, type Analysis } from "./analyze";
+import { kmeans1d, runMethod, silhouette1d, type ClusterMethod } from "./cluster1d";
+
+export type { ClusterMethod } from "./cluster1d";
+/** Method used when none is given (the winner of the benchmark in docs/clustering-report.md). */
+export const DEFAULT_METHOD: ClusterMethod = "gmm";
 
 export interface FreqCluster {
   /** Centre of the band, in Hz (energy-weighted). */
@@ -41,9 +48,10 @@ export interface FreqCluster {
 }
 
 export interface Clustering {
+  method: ClusterMethod;
   /** Number of bands after merging. */
   k: number;
-  /** k that k-means chose (best silhouette), before merging. */
+  /** Number of clusters the method found, before merging. */
   chosenK: number;
   /** Weighted silhouette of the chosen k (−1..1, higher = better separated). */
   silhouette: number;
@@ -61,168 +69,6 @@ export interface Clustering {
 }
 
 const SIGMA_KEEP = 2;
-const MAX_K = 24;
-
-/** Small deterministic PRNG so the same file always gives the same clusters. */
-function mulberry32(seed: number) {
-  return () => {
-    seed |= 0;
-    seed = (seed + 0x6d2b79f5) | 0;
-    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-/**
- * Weighted 1-D k-means (Lloyd's algorithm) with k-means++ seeding and a few
- * restarts; returns the run with the lowest inertia.
- */
-export function kmeans1d(
-  xs: ArrayLike<number>,
-  ws: ArrayLike<number>,
-  k: number,
-  restarts = 6,
-  init?: number[],
-) {
-  const n = xs.length;
-  const idx: number[] = [];
-  for (let i = 0; i < n; i++) if (ws[i] > 0) idx.push(i);
-  k = Math.max(1, Math.min(k, idx.length));
-  const rand = mulberry32(0x5eed + k);
-
-  let best = { centers: [] as number[], assign: new Int32Array(n), inertia: Infinity };
-  for (let run = 0; run < (init ? 1 : restarts); run++) {
-    // k-means++ seeding: next centre drawn ∝ weight × distance².
-    const totalW = idx.reduce((s, i) => s + ws[i], 0);
-    const pick = (score: (i: number) => number, total: number) => {
-      let r = rand() * total;
-      for (const i of idx) if ((r -= score(i)) <= 0) return xs[i];
-      return xs[idx[idx.length - 1]];
-    };
-    const centers = init ? [...init] : [pick((i) => ws[i], totalW)];
-    while (!init && centers.length < k) {
-      const d2 = (i: number) => {
-        let m = Infinity;
-        for (const c of centers) m = Math.min(m, (xs[i] - c) ** 2);
-        return ws[i] * m;
-      };
-      const total = idx.reduce((s, i) => s + d2(i), 0);
-      if (total <= 0) break;
-      centers.push(pick(d2, total));
-    }
-
-    const assign = new Int32Array(n);
-    for (let iter = 0; iter < 100; iter++) {
-      let moved = false;
-      for (let i = 0; i < n; i++) {
-        let bc = 0;
-        let bd = Infinity;
-        for (let c = 0; c < centers.length; c++) {
-          const d = Math.abs(xs[i] - centers[c]);
-          if (d < bd) {
-            bd = d;
-            bc = c;
-          }
-        }
-        if (assign[i] !== bc) {
-          assign[i] = bc;
-          moved = true;
-        }
-      }
-      const sum = new Float64Array(centers.length);
-      const wsum = new Float64Array(centers.length);
-      for (const i of idx) {
-        sum[assign[i]] += xs[i] * ws[i];
-        wsum[assign[i]] += ws[i];
-      }
-      for (let c = 0; c < centers.length; c++) if (wsum[c] > 0) centers[c] = sum[c] / wsum[c];
-      if (!moved && iter > 0) break;
-    }
-
-    let inertia = 0;
-    for (const i of idx) inertia += ws[i] * (xs[i] - centers[assign[i]]) ** 2;
-    if (inertia < best.inertia) best = { centers: [...centers], assign, inertia };
-  }
-  return best;
-}
-
-/**
- * Weighted silhouette of a 1-D clustering: for each point, a = mean distance to
- * its own cluster, b = mean distance to the nearest other cluster,
- * s = (b − a) / max(a, b). Averaged with the point weights.
- */
-export function silhouette1d(xs: ArrayLike<number>, ws: ArrayLike<number>, assign: Int32Array, k: number) {
-  const idx: number[] = [];
-  for (let i = 0; i < xs.length; i++) if (ws[i] > 0) idx.push(i);
-  const sum = new Float64Array(k);
-  const wsum = new Float64Array(k);
-  let total = 0;
-  let acc = 0;
-  for (const i of idx) {
-    sum.fill(0);
-    wsum.fill(0);
-    for (const j of idx) {
-      if (i === j) continue;
-      sum[assign[j]] += ws[j] * Math.abs(xs[i] - xs[j]);
-      wsum[assign[j]] += ws[j];
-    }
-    const own = assign[i];
-    if (wsum[own] <= 0) continue; // singleton: silhouette 0 by convention
-    const a = sum[own] / wsum[own];
-    let b = Infinity;
-    for (let c = 0; c < k; c++) if (c !== own && wsum[c] > 0) b = Math.min(b, sum[c] / wsum[c]);
-    if (!isFinite(b)) continue;
-    acc += ws[i] * ((b - a) / Math.max(a, b, 1e-9));
-    total += ws[i];
-  }
-  return total > 0 ? acc / total : 0;
-}
-
-/**
- * Spectral peaks of a weighted 1-D profile, strongest first, keeping only peaks
- * at least `minGap` away from every stronger peak.
- */
-function peaksOf(xs: ArrayLike<number>, ws: ArrayLike<number>, minGap: number) {
-  const w = (i: number) => (i >= 0 && i < ws.length ? ws[i] : 0);
-  let max = 0;
-  for (let i = 0; i < ws.length; i++) max = Math.max(max, ws[i]);
-  const cand: number[] = [];
-  for (let i = 0; i < ws.length; i++) {
-    const v = ws[i];
-    if (v > 0.005 * max && v >= w(i - 1) && v > w(i + 1) && v >= w(i - 2) && v > w(i + 2)) cand.push(i);
-  }
-  cand.sort((a, b) => ws[b] - ws[a]);
-  const out: number[] = [];
-  for (const i of cand) if (out.every((x) => Math.abs(x - xs[i]) >= minGap)) out.push(xs[i]);
-  return out;
-}
-
-/**
- * Picks k automatically from both frequency distance and cluster separation.
- * Candidate centres are the spectral peaks (strongest first, at least `minGap`
- * — one semitone — apart). For each k, k-means starts from the k strongest
- * peaks and refines them; each result is scored with the silhouette. The
- * chosen k is the LARGEST one whose silhouette stays within 90% of the best and
- * whose centres are still ≥ minGap apart, so every real note gets its own
- * cluster but a single note is never split.
- */
-export function autoKmeans1d(xs: ArrayLike<number>, ws: ArrayLike<number>, minGap: number, maxK = MAX_K) {
-  const peaks = peaksOf(xs, ws, minGap);
-  const top = Math.min(maxK, peaks.length);
-  if (top < 2) return { ...kmeans1d(xs, ws, 1, 1), k: 1, score: 0 };
-  const runs = [];
-  for (let k = 2; k <= top; k++) {
-    const run = kmeans1d(xs, ws, k, 1, peaks.slice(0, k));
-    const c = [...run.centers].sort((x, y) => x - y);
-    let gap = Infinity;
-    for (let i = 1; i < c.length; i++) gap = Math.min(gap, c[i] - c[i - 1]);
-    runs.push({ ...run, k: c.length, score: silhouette1d(xs, ws, run.assign, run.centers.length), gap });
-  }
-  const best = Math.max(...runs.map((r) => r.score));
-  const ok = runs.filter((r) => r.score >= 0.9 * best && r.gap >= minGap);
-  return ok.length ? ok[ok.length - 1] : runs.find((r) => r.score === best)!;
-}
 
 /** How many clusters are "strong": at least 1/20 of the strongest cluster's energy. */
 export function autoKeep(shares: number[]) {
@@ -235,8 +81,18 @@ function quantile(xs: ArrayLike<number>, q: number) {
   return a.length ? a[Math.floor((a.length - 1) * q)] : 0;
 }
 
-/** Pass k = null to choose k automatically (best silhouette). */
-export function clusterFrequencies(a: Analysis, k: number | null = null, keep: number | null = null): Clustering {
+export interface ClusterOptions {
+  method?: ClusterMethod;
+  /** Fixed k (k-means only); omit to choose automatically. */
+  k?: number | null;
+  /** Keep only the N strongest bands; omit for automatic. */
+  keep?: number | null;
+}
+
+export function clusterFrequencies(a: Analysis, opts: ClusterOptions = {}): Clustering {
+  const method = opts.method ?? DEFAULT_METHOD;
+  const k = opts.k ?? null;
+  const keep = opts.keep ?? null;
   const { frames, rows, data } = a;
 
   // --- 0. Prominence above the local baseline ---
@@ -275,9 +131,15 @@ export function clusterFrequencies(a: Analysis, k: number | null = null, keep: n
   const totalW = rowW.reduce((s, w) => s + w, 0) || 1;
   const rowIdx = Float64Array.from({ length: rows }, (_, r) => r);
   const semitone = rows / (12 * Math.log2(MAX_HZ / MIN_HZ));
-  const run = k === null ? autoKmeans1d(rowIdx, rowW, semitone) : { ...kmeans1d(rowIdx, rowW, k), score: NaN };
+  const run =
+    k === null
+      ? runMethod(method, rowIdx, rowW, semitone)
+      : (() => {
+          const r = kmeans1d(rowIdx, rowW, k);
+          return { ...r, k: r.centers.length, score: silhouette1d(rowIdx, rowW, r.assign, r.centers.length) };
+        })();
   const { centers, assign } = run;
-  const silhouette = k === null ? run.score : silhouette1d(rowIdx, rowW, assign, centers.length);
+  const silhouette = run.score;
 
   /** Weighted centre / spread of a set of rows. */
   const stats = (inCluster: (r: number) => boolean) => {
@@ -391,6 +253,7 @@ export function clusterFrequencies(a: Analysis, k: number | null = null, keep: n
     .sort((x, y) => x.hz - y.hz);
 
   return {
+    method,
     k: raw.length,
     chosenK: centers.length,
     silhouette,

@@ -7,6 +7,12 @@
   gap: 16px;
 }
 
+.header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+}
 .header h1 {
   margin: 0 0 4px;
   font-size: 22px;
@@ -75,9 +81,9 @@
   border-color: var(--accent);
 }
 .btnLive {
-  border-color: #ff5a6e;
-  color: #ff8a98;
-  background: rgba(255, 90, 110, 0.12);
+  border-color: var(--live);
+  color: var(--live-text);
+  background: var(--live-soft);
 }
 .btnGhost {
   background: transparent;
@@ -133,7 +139,7 @@
   flex: none;
   font-family: var(--mono);
   font-size: 11px;
-  color: #7c8496;
+  color: var(--axis);
 }
 .spectroAxis span {
   position: absolute;
@@ -146,7 +152,7 @@
   min-width: 0;
   height: 220px;
   border-radius: 8px;
-  background: #07090d;
+  background: var(--plot-bg);
 }
 
 .legend {
@@ -186,7 +192,7 @@
   min-width: 0;
   height: 280px;
   border-radius: 8px;
-  background: #07090d;
+  background: var(--plot-bg);
   cursor: crosshair;
 }
 
@@ -212,7 +218,7 @@
   margin-top: 6px;
   font-family: var(--mono);
   font-size: 11px;
-  color: #7c8496;
+  color: var(--axis);
 }
 
 .placeholder {
@@ -221,7 +227,7 @@
   place-items: center;
   color: var(--text-muted);
   border-radius: 8px;
-  background: #07090d;
+  background: var(--plot-bg);
 }
 
 .peaks {
@@ -255,7 +261,7 @@
 }
 .peaks small {
   margin-left: auto;
-  color: #7c8496;
+  color: var(--axis);
 }
 
 .linkBtn {
@@ -334,6 +340,178 @@
   width: 100%;
   height: 120px;
   border-radius: 8px;
-  background: #101318;
+  background: var(--plot-bg-2);
   cursor: ew-resize;
+  /* Horizontal swipes scroll the history; vertical ones still scroll the page. */
+  touch-action: pan-y;
+}
+
+/* Theme toggle: both labels are rendered; CSS shows the one for the other theme. */
+.themeBtn {
+  flex: none;
+  padding: 7px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text);
+  font-size: 13px;
+  white-space: nowrap;
+}
+.themeBtn:hover {
+  border-color: var(--accent);
+}
+.themeLight {
+  display: none;
+}
+:global([data-theme="light"]) .themeDark {
+  display: none;
+}
+:global([data-theme="light"]) .themeLight {
+  display: inline;
+}
+
+.inlineSelect {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  min-width: 0;
+  margin-bottom: 10px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+.cardHead .inlineSelect {
+  margin-bottom: 0;
+}
+.inlineSelect select {
+  min-width: 0;
+  max-width: 100%;
+  text-overflow: ellipsis;
+  padding: 5px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+
+.degree,
+.degreeOut {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-family: var(--mono);
+}
+.degree {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.degreeOut {
+  background: var(--live-soft);
+  color: var(--live-text);
+}
+
+.profiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 10px;
+  margin-top: 12px;
+}
+.profile {
+  padding: 8px 10px 6px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-input);
+}
+.profileHead {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 13px;
+}
+.profileHead b {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+.keyBadge {
+  flex: none;
+  min-width: 34px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--border);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: center;
+}
+.bars {
+  display: grid;
+  grid-template-columns: repeat(12, 1fr);
+  gap: 2px;
+  height: 64px;
+}
+.barCol {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-items: center;
+  min-width: 0;
+}
+.bar {
+  width: 100%;
+  border-radius: 2px 2px 0 0;
+}
+.barCol span {
+  font-size: 9px;
+  line-height: 14px;
+  color: var(--text-muted);
+  font-family: var(--mono);
+}
+
+/* Phones: stack card headings above their readouts, tighten spacing. */
+@media (max-width: 600px) {
+  .page {
+    padding: 20px 12px 36px;
+    gap: 12px;
+  }
+  .card {
+    padding: 12px 12px 14px;
+  }
+  .cardHead {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+  }
+  .readout {
+    text-align: left;
+  }
+  .header h1 {
+    font-size: 19px;
+  }
+  .header p {
+    font-size: 14px;
+  }
+  .track {
+    height: 220px;
+  }
+  .musicRow {
+    flex-direction: column;
+    gap: 4px;
+  }
+  .musicLabel {
+    width: auto;
+  }
+  .music .peaks {
+    grid-template-columns: 1fr;
+  }
+  .progress,
+  .timeAxis {
+    margin-left: 38px;
+  }
 }

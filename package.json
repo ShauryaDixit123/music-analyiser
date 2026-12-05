@@ -6,7 +6,8 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "bench": "tsc -p tsconfig.bench.json && node .bench/scripts/bench/clustering.js"
   },
   "dependencies": {
     "next": "16.5.0",

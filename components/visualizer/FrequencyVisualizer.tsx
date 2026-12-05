@@ -2,34 +2,42 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { analyzeBuffer, hzAt, logPos, noteName, ROWS, type Analysis } from "./analyze";
-import { clusterFrequencies, type Clustering, type FreqCluster } from "./cluster";
+import { clusterFrequencies, DEFAULT_METHOD, type ClusterMethod, type Clustering, type FreqCluster } from "./cluster";
+import { METHODS } from "./cluster1d";
 import { labelClusters, type MusicLabels } from "./music";
 import {
   buildFileTimeline,
   drawActivity,
   drawPattern,
   frameMedian,
-  LABEL_W,
+  labelW,
   laneBands,
   laneCanvasHeight,
+  SEG,
   Timeline,
   type LaneBand,
 } from "./pattern";
+import { applyTheme, currentTheme, palette } from "./theme";
+import { degreeIn, keyColor, keysContaining, keyShort, PITCHES, pitchClassOf, type KeyEstimate } from "./tonal";
+import { chromaCanvasHeight, drawChromagram, drawKeyProgression, keyCanvasHeight, keyRows } from "./tonalViews";
 import styles from "./visualizer.module.css";
 
 const BAR_COUNT = 140;
-const PATTERN_STEPS = 64; // 4 bars of 16th notes
+/** Steps shown in the pattern grid: 4 bars on desktop, fewer on narrow screens so cells stay tappable. */
+const patternSteps = (cssWidth: number) => (cssWidth < 560 ? 16 : cssWidth < 820 ? 32 : 64);
 const ACTIVITY_WINDOW = 20; // seconds shown in the activity graph
 const LIVE_FRAMES = 150; // ~5 s of live history (one frame every ~33 ms)
 const GRID_HZ = [50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000];
-const BG = "#07090d";
-const BG_RGB = [7, 9, 13];
 
 type Source = "file" | "mic" | null;
 
 /** Bass is red, mids are yellow/green, treble is blue/violet. */
 function hueAt(pos: number) {
   return pos * 280;
+}
+/** Dark end of a bar gradient: deep colour on dark backgrounds, pale tint on light ones. */
+function gradBase(hue: number) {
+  return palette().dark ? `hsl(${hue} 85% 28%)` : `hsl(${hue} 75% 82%)`;
 }
 function formatHz(hz: number) {
   return hz >= 1000 ? `${(hz / 1000).toFixed(hz >= 10000 ? 0 : 1)}k` : `${Math.round(hz)}`;
@@ -67,11 +75,12 @@ function drawFreqGrid(g: CanvasRenderingContext2D, W: number, plotH: number, dpr
   g.font = `${11 * dpr}px ui-monospace, Menlo, monospace`;
   g.textAlign = "center";
   g.textBaseline = "top";
+  const pal = palette();
   for (const hz of GRID_HZ) {
     const x = logPos(hz) * W;
-    g.fillStyle = "rgba(255,255,255,0.07)";
+    g.fillStyle = pal.grid;
     g.fillRect(Math.round(x), 0, dpr, plotH);
-    g.fillStyle = "#7c8496";
+    g.fillStyle = pal.axis;
     g.fillText(formatHz(hz), Math.min(Math.max(x, 12 * dpr), W - 14 * dpr), plotH + 6 * dpr);
   }
 }
@@ -83,7 +92,8 @@ function renderSpectrogramImage(a: Analysis, data: Float32Array = a.data, gamma 
   off.height = a.rows;
   const g = off.getContext("2d")!;
   const img = g.createImageData(a.frames, a.rows);
-  const rowRgb = Array.from({ length: a.rows }, (_, r) => hslToRgb(hueAt((r + 0.5) / a.rows), 0.9, 0.58));
+  const BG_RGB = palette().bgRgb;
+  const rowRgb = Array.from({ length: a.rows }, (_, r) => hslToRgb(hueAt((r + 0.5) / a.rows), 0.9, palette().dark ? 0.58 : 0.45));
   for (let f = 0; f < a.frames; f++) {
     for (let r = 0; r < a.rows; r++) {
       const v = data[f * a.rows + r];
@@ -118,11 +128,11 @@ function drawSummary(canvas: HTMLCanvasElement, a: Analysis) {
     const hMean = a.rowMean[r] * plotH;
     g.fillStyle = `hsl(${hue} 80% 55% / 0.22)`;
     g.fillRect(x, plotH - hMax, colW + 0.5, hMax);
-    g.fillStyle = `hsl(${hue} 90% 60%)`;
+    g.fillStyle = `hsl(${hue} 90% ${palette().dark ? 60 : 45}%)`;
     g.fillRect(x, plotH - hMax, colW + 0.5, Math.max(dpr, 1.5 * dpr));
     const grad = g.createLinearGradient(0, plotH - hMean, 0, plotH);
-    grad.addColorStop(0, `hsl(${hue} 95% 60%)`);
-    grad.addColorStop(1, `hsl(${hue} 85% 28%)`);
+    grad.addColorStop(0, `hsl(${hue} 95% ${palette().dark ? 60 : 50}%)`);
+    grad.addColorStop(1, gradBase(hue));
     g.fillStyle = grad;
     g.fillRect(x, plotH - hMean, colW + 0.5, hMean);
   }
@@ -136,7 +146,7 @@ function drawSummary(canvas: HTMLCanvasElement, a: Analysis) {
     const r = Math.min(a.rows - 1, Math.floor(pos * a.rows));
     const x = pos * W;
     const y = plotH - a.rowMean[r] * plotH - 4 * dpr;
-    g.fillStyle = "#e7eaf0";
+    g.fillStyle = palette().textStrong;
     g.beginPath();
     g.moveTo(x, y);
     g.lineTo(x - 4 * dpr, y - 6 * dpr);
@@ -153,7 +163,8 @@ function drawTrack(canvas: HTMLCanvasElement, img: HTMLCanvasElement | null, aud
   const g = canvas.getContext("2d")!;
   const W = canvas.width;
   const H = canvas.height;
-  g.fillStyle = BG;
+  const pal = palette();
+  g.fillStyle = pal.bg;
   g.fillRect(0, 0, W, H);
   if (!img) return;
   g.imageSmoothingEnabled = true;
@@ -161,9 +172,9 @@ function drawTrack(canvas: HTMLCanvasElement, img: HTMLCanvasElement | null, aud
   g.drawImage(img, 0, 0, W, H);
   if (audio && audio.duration > 0) {
     const x = (audio.currentTime / audio.duration) * W;
-    g.fillStyle = "rgba(7,9,13,0.35)";
+    g.fillStyle = pal.unplayed;
     g.fillRect(x, 0, W - x, H);
-    g.fillStyle = "#ffffff";
+    g.fillStyle = pal.playhead;
     g.fillRect(Math.round(x), 0, 1.5 * dpr, H);
   }
 }
@@ -176,19 +187,20 @@ function drawClusterSummary(canvas: HTMLCanvasElement, a: Analysis, c: Clusterin
   const dpr = window.devicePixelRatio || 1;
   const plotH = H - 22 * dpr;
   const colW = W / a.rows;
+  const pal = palette();
   g.clearRect(0, 0, W, H);
 
   // Band shading for each cluster: kept ones tinted, cancelled ones hatched grey.
   for (const cl of c.clusters) {
     const x0 = cl.rowLo * colW;
     const x1 = (cl.rowHi + 1) * colW;
-    g.fillStyle = cl.kept ? `hsl(${hueAt((cl.centerRow + 0.5) / a.rows)} 80% 55% / 0.09)` : "rgba(255,255,255,0.025)";
+    g.fillStyle = cl.kept ? `hsl(${hueAt((cl.centerRow + 0.5) / a.rows)} 80% 55% / ${pal.dark ? 0.09 : 0.12})` : pal.cancelledBand;
     g.fillRect(x0, 0, x1 - x0, plotH);
   }
   drawFreqGrid(g, W, plotH, dpr);
 
   // What was there before (faint), so the cancellation is visible.
-  g.fillStyle = "rgba(140,150,170,0.22)";
+  g.fillStyle = pal.ghost;
   for (let r = 0; r < a.rows; r++) {
     const h = a.rowMean[r] * plotH;
     g.fillRect(r * colW, plotH - h, colW + 0.5, h);
@@ -204,8 +216,8 @@ function drawClusterSummary(canvas: HTMLCanvasElement, a: Analysis, c: Clusterin
     const x = r * colW;
     const hMean = Math.min(1, c.rowMean[r] * scale) * plotH;
     const grad = g.createLinearGradient(0, plotH - hMean, 0, plotH);
-    grad.addColorStop(0, `hsl(${hue} 95% 62%)`);
-    grad.addColorStop(1, `hsl(${hue} 85% 28%)`);
+    grad.addColorStop(0, `hsl(${hue} 95% ${pal.dark ? 62 : 48}%)`);
+    grad.addColorStop(1, gradBase(hue));
     g.fillStyle = grad;
     g.fillRect(x, plotH - hMean, colW + 0.5, hMean);
   }
@@ -216,17 +228,22 @@ function drawClusterSummary(canvas: HTMLCanvasElement, a: Analysis, c: Clusterin
   g.font = `${10 * dpr}px ui-monospace, Menlo, monospace`;
   let n = 0;
   let lastLabelX = -Infinity;
+  let lastNumX = -Infinity;
   for (const cl of c.clusters) {
     if (!cl.kept) continue;
     n++;
     const x = ((cl.centerRow + 0.5) / a.rows) * W;
-    g.fillStyle = "rgba(231,234,240,0.55)";
+    g.fillStyle = pal.marker;
     g.fillRect(Math.round(x), 28 * dpr, dpr, plotH - 28 * dpr);
-    g.fillStyle = "#e7eaf0";
-    g.fillText(String(n), x, 2 * dpr);
+    g.fillStyle = pal.textStrong;
+    // Skip numbers that would collide with the previous one (dense clusters on narrow screens).
+    if (x - lastNumX >= (n >= 10 ? 16 : 11) * dpr) {
+      g.fillText(String(n), x, 2 * dpr);
+      lastNumX = x;
+    }
     const name = names[n - 1];
     if (name && x - lastLabelX > 70 * dpr) {
-      g.fillStyle = "#aab2c2";
+      g.fillStyle = pal.text;
       g.textAlign = x > W - 60 * dpr ? "right" : x < 60 * dpr ? "left" : "center";
       g.fillText(name, x, 15 * dpr);
       g.textAlign = "center";
@@ -251,8 +268,16 @@ export function FrequencyVisualizer() {
     null,
   );
 
-  // Automatic: k chosen by silhouette, weak clusters cancelled.
-  const clustering = useMemo(() => (analysis ? clusterFrequencies(analysis) : null), [analysis]);
+  /** Clustering method (A/B in the app); default = benchmark winner. */
+  const [method, setMethod] = useState<ClusterMethod>(DEFAULT_METHOD);
+  /** Bumped on theme toggle so pre-rendered images and static charts repaint. */
+  const [themeVersion, setThemeVersion] = useState(0);
+  /** Which chromagram to show: null = whole song, else an instrument lane. */
+  const [tonalLane, setTonalLane] = useState<string | null>(null);
+  const [tonal, setTonal] = useState<TonalInfo | null>(null);
+
+  // Automatic: the method picks the number of clusters; weak clusters are cancelled.
+  const clustering = useMemo(() => (analysis ? clusterFrequencies(analysis, { method }) : null), [analysis, method]);
   const labels = useMemo(
     () => (clustering ? labelClusters(clustering.clusters.filter((c) => c.kept), clustering.rowMean) : null),
     [clustering],
@@ -285,6 +310,12 @@ export function FrequencyVisualizer() {
   const liveRingRef = useRef({ data: new Float32Array(LIVE_FRAMES * ROWS), filled: 0, next: 0 });
   const activityRef = useRef<HTMLCanvasElement>(null);
   const patternRef = useRef<HTMLCanvasElement>(null);
+  const keyRef = useRef<HTMLCanvasElement>(null);
+  const chromaRef = useRef<HTMLCanvasElement>(null);
+  const methodRef = useRef<ClusterMethod>(DEFAULT_METHOD);
+  const tonalLaneRef = useRef<string | null>(null);
+  const songKeyRef = useRef<KeyEstimate | null>(null);
+  const themeDirtyRef = useRef(false);
   /** Whole live session: every instrument's activity since the mic started (or history was reset). */
   const liveTimelineRef = useRef(new Timeline(80)); // analyser spans -100..-20 dB
   const liveClockRef = useRef(0);
@@ -292,7 +323,9 @@ export function FrequencyVisualizer() {
   const micPausedRef = useRef(false);
   /** How far (seconds) the timeline views are scrolled back from "now" / the playhead. */
   const viewBackRef = useRef(0);
-  const viewRef = useRef({ t0: 0, t1: 1, firstStep: 0, stepSec: 0.125 });
+  const viewRef = useRef({ t0: 0, t1: 1, firstStep: 0, stepSec: 0.125, steps: 64 });
+  /** Set while a drag is scrolling the timeline, so the release isn't treated as a click-to-seek. */
+  const draggedRef = useRef(false);
   const fileTimelineRef = useRef<Timeline | null>(null);
   const fileModeRef = useRef(false);
 
@@ -336,6 +369,22 @@ export function FrequencyVisualizer() {
     micStreamRef.current?.getTracks().forEach((t) => t.stop());
     micStreamRef.current = null;
   }, []);
+
+  useEffect(() => {
+    methodRef.current = method;
+    tonalLaneRef.current = tonalLane;
+  }, [method, tonalLane]);
+
+  const toggleTheme = useCallback(() => {
+    applyTheme(currentTheme() === "dark" ? "light" : "dark");
+    themeDirtyRef.current = true; // the scrolling spectrogram repaints its background
+    setThemeVersion((v) => v + 1);
+  }, []);
+
+  // Re-render the whole-track spectrogram in the new theme's colours.
+  useEffect(() => {
+    if (analysis) trackImageRef.current = renderSpectrogramImage(analysis);
+  }, [analysis, themeVersion]);
 
   /** Decodes the entire file and runs the full-track analysis. */
   const analyzeFile = useCallback(async (file: File, ctx: AudioContext) => {
@@ -450,16 +499,66 @@ export function FrequencyVisualizer() {
 
   // Scroll wheel on the timeline views looks back in history (and forward again).
   useEffect(() => {
-    const onWheel = (e: WheelEvent) => {
-      e.preventDefault();
-      const d = (Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY) * 0.02;
-      const tl = fileModeRef.current ? fileTimelineRef.current : liveTimelineRef.current;
-      const max = tl ? tl.duration : 0;
-      viewBackRef.current = Math.max(fileModeRef.current ? -max : 0, Math.min(max, viewBackRef.current + d));
+    /** Keeps the scrolled-back view inside the recorded time range. */
+    const clampBack = (back: number) => {
+      const W = ACTIVITY_WINDOW;
+      if (fileModeRef.current) {
+        const dur = fileTimelineRef.current?.duration ?? 0;
+        const now = audioRef.current?.currentTime ?? 0;
+        // File view: t1 = now + W/4 − back must stay within [min(W, dur), dur + W/4].
+        return Math.max(now - dur, Math.min(now + W / 4 - Math.min(W, dur), back));
+      }
+      const dur = liveTimelineRef.current.duration;
+      return Math.max(0, Math.min(Math.max(0, dur - W), back));
     };
-    const els = [activityRef.current, patternRef.current].filter((x): x is HTMLCanvasElement => !!x);
-    els.forEach((el) => el.addEventListener("wheel", onWheel, { passive: false }));
-    return () => els.forEach((el) => el.removeEventListener("wheel", onWheel));
+    // Only sideways scrolling (trackpad swipe, Shift+wheel) moves the history;
+    // a normal vertical wheel keeps scrolling the page.
+    const onWheel = (e: WheelEvent) => {
+      const dx = e.shiftKey && !e.deltaX ? e.deltaY : e.deltaX;
+      if (Math.abs(dx) <= Math.abs(e.shiftKey ? 0 : e.deltaY)) return;
+      e.preventDefault();
+      viewBackRef.current = clampBack(viewBackRef.current - dx * 0.02);
+    };
+    const els = [activityRef.current, patternRef.current, keyRef.current, chromaRef.current].filter(
+      (x): x is HTMLCanvasElement => !!x,
+    );
+    // Horizontal drag / swipe does the same on touch screens (vertical swipes still scroll the page).
+    let drag: { x: number; back: number; secPerPx: number } | null = null;
+    const onDown = (e: PointerEvent) => {
+      const el = e.currentTarget as HTMLCanvasElement;
+      const plotW = Math.max(1, el.clientWidth - labelW());
+      const v = viewRef.current;
+      const span = el === patternRef.current ? v.steps * v.stepSec : v.t1 - v.t0;
+      drag = { x: e.clientX, back: viewBackRef.current, secPerPx: span / plotW };
+      draggedRef.current = false;
+    };
+    const onMove = (e: PointerEvent) => {
+      if (!drag) return;
+      const dx = e.clientX - drag.x;
+      if (Math.abs(dx) > 6) draggedRef.current = true;
+      if (!draggedRef.current) return;
+      viewBackRef.current = clampBack(drag.back + dx * drag.secPerPx);
+    };
+    const onUp = () => {
+      drag = null;
+      // Let the click that follows a drag see the flag, then clear it.
+      setTimeout(() => (draggedRef.current = false), 0);
+    };
+    els.forEach((el) => {
+      el.addEventListener("wheel", onWheel, { passive: false });
+      el.addEventListener("pointerdown", onDown);
+      el.addEventListener("pointermove", onMove);
+      el.addEventListener("pointerup", onUp);
+      el.addEventListener("pointercancel", onUp);
+    });
+    return () =>
+      els.forEach((el) => {
+        el.removeEventListener("wheel", onWheel);
+        el.removeEventListener("pointerdown", onDown);
+        el.removeEventListener("pointermove", onMove);
+        el.removeEventListener("pointerup", onUp);
+        el.removeEventListener("pointercancel", onUp);
+      });
   }, []);
 
   // Autoplay newly loaded files.
@@ -479,9 +578,9 @@ export function FrequencyVisualizer() {
     const ro = new ResizeObserver(redraw);
     ro.observe(canvas);
     return () => ro.disconnect();
-  }, [analysis]);
+  }, [analysis, themeVersion]);
 
-  // Cleaned (k-means) spectrogram image + frequency chart.
+  // Cleaned (clustered) spectrogram image + frequency chart.
   useEffect(() => {
     cleanImageRef.current = analysis && clustering ? renderSpectrogramImage(analysis, clustering.data, 1.3) : null;
     const canvas = cleanSummaryRef.current;
@@ -494,7 +593,7 @@ export function FrequencyVisualizer() {
     const ro = new ResizeObserver(redraw);
     ro.observe(canvas);
     return () => ro.disconnect();
-  }, [analysis, clustering, labels]);
+  }, [analysis, clustering, labels, themeVersion]);
 
   // Render loop for everything that moves.
   useEffect(() => {
@@ -504,6 +603,8 @@ export function FrequencyVisualizer() {
     let lastPushPrev = 0;
     let lastBpm = 0;
     let lastInfo = 0;
+    let lastTonal = 0;
+    let clusterEvery = 250; // ms; stretched if the chosen method is slow
     let bins: Uint8Array<ArrayBuffer> | null = null;
 
     const draw = (t: number) => {
@@ -556,14 +657,14 @@ export function FrequencyVisualizer() {
             const hh = hold[i] * plotH;
             g.fillStyle = `hsl(${hue} 80% 55% / 0.2)`;
             g.fillRect(x, plotH - hh, w, hh);
-            g.fillStyle = `hsl(${hue} 90% 65%)`;
+            g.fillStyle = `hsl(${hue} 90% ${palette().dark ? 65 : 45}%)`;
             g.fillRect(x, plotH - hh, w, 1.5 * dpr);
           }
 
           const h = Math.max(dpr, v * plotH);
           const grad = g.createLinearGradient(0, plotH - h, 0, plotH);
-          grad.addColorStop(0, `hsl(${hue} 95% ${55 + v * 15}%)`);
-          grad.addColorStop(1, `hsl(${hue} 85% 30%)`);
+          grad.addColorStop(0, `hsl(${hue} 95% ${palette().dark ? 55 + v * 15 : 50 - v * 8}%)`);
+          grad.addColorStop(1, gradBase(hue));
           g.fillStyle = grad;
           g.fillRect(x, plotH - h, w, h);
         }
@@ -572,9 +673,10 @@ export function FrequencyVisualizer() {
       // --- Live scrolling spectrogram (microphone / idle) ---
       const spectro = spectroRef.current;
       if (spectro) {
-        if (fitCanvas(spectro)) {
+        if (fitCanvas(spectro) || themeDirtyRef.current) {
+          themeDirtyRef.current = false;
           const s = spectro.getContext("2d")!;
-          s.fillStyle = BG;
+          s.fillStyle = palette().bg;
           s.fillRect(0, 0, spectro.width, spectro.height);
         }
         if (active) {
@@ -589,7 +691,11 @@ export function FrequencyVisualizer() {
             const p0 = 1 - (r + 1) / rows;
             const p1 = 1 - r / rows;
             const v = level(hzAt(p0), hzAt(p1));
-            s.fillStyle = v < 0.02 ? BG : `hsl(${hueAt((p0 + p1) / 2)} 90% ${Math.round(v * v * 62)}%)`;
+            const pal = palette();
+            s.fillStyle =
+              v < 0.02
+                ? pal.bg
+                : `hsl(${hueAt((p0 + p1) / 2)} 90% ${pal.dark ? Math.round(v * v * 62) : Math.round(100 - v * v * 55)}%)`;
             s.fillRect(SW - step, Math.floor(r * rowH), step, Math.ceil(rowH));
           }
         }
@@ -616,7 +722,7 @@ export function FrequencyVisualizer() {
             for (let r = b.rowLo; r <= b.rowHi; r++) s2 += frame[r];
             return { name: b.name, hz: b.hz, level: s2 / (b.rowHi - b.rowLo + 1) - med };
           });
-          tl.addFrame(liveClockRef.current, frame, tonal);
+          tl.addFrame(liveClockRef.current, frame, tonal, liveBandsRef.current);
           if (liveClockRef.current - lastBpm > 2) {
             lastBpm = liveClockRef.current;
             tl.updateBpm(12);
@@ -625,7 +731,7 @@ export function FrequencyVisualizer() {
         lastPushPrev = t;
       }
       const liveCanvas = liveCleanRef.current;
-      if (liveCanvas && t - lastCluster > 250) {
+      if (liveCanvas && t - lastCluster > clusterEvery) {
         lastCluster = t;
         fitCanvas(liveCanvas);
         if (ring.filled >= 10) {
@@ -639,7 +745,10 @@ export function FrequencyVisualizer() {
             if (liveData[i] > rowMax[r]) rowMax[r] = liveData[i];
           }
           const liveAnalysis: Analysis = { frames, rows: ROWS, data: liveData, rowMax, rowMean, duration: 0, peaks: [] };
-          const c = clusterFrequencies(liveAnalysis);
+          const started = performance.now();
+          const c = clusterFrequencies(liveAnalysis, { method: methodRef.current });
+          // Keep clustering under ~25% of the main thread.
+          clusterEvery = Math.max(250, (performance.now() - started) * 4);
           const l = labelClusters(c.clusters.filter((x) => x.kept), c.rowMean);
           drawClusterSummary(liveCanvas, liveAnalysis, c, l.notes.map(labelName));
           setLive({ clustering: c, labels: l });
@@ -680,15 +789,56 @@ export function FrequencyVisualizer() {
         const pat = patternRef.current;
         if (pat) {
           sizeTo(pat);
+          const steps = patternSteps(pat.clientWidth);
           const cur = Math.floor((now - back) / stepSec);
           // Live: scrolls, newest step on the right. File: pages of 4 bars, like a sequencer.
           const first = fileTl
-            ? Math.floor(Math.max(0, cur) / PATTERN_STEPS) * PATTERN_STEPS
-            : Math.max(0, cur - PATTERN_STEPS + 1);
+            ? Math.floor(Math.max(0, cur) / steps) * steps
+            : Math.max(0, cur - steps + 1);
           viewRef.current.firstStep = first;
           viewRef.current.stepSec = stepSec;
-          drawPattern(pat, tl, first, PATTERN_STEPS, fileTl ? Math.floor(now / stepSec) : back > 0 ? null : cur);
+          viewRef.current.steps = steps;
+          drawPattern(pat, tl, first, steps, fileTl ? Math.floor(now / stepSec) : back > 0 ? null : cur);
         }
+        // --- Key progression + chromagram (same time window as the activity graph) ---
+        if (t - lastTonal > 1000) {
+          lastTonal = t;
+          const songKey = tl.keyOf(null);
+          songKeyRef.current = songKey;
+          const seg = Math.max(0, Math.floor((now - (fileTl ? 0 : 0.01)) / SEG));
+          const path = tl.keyPathFor(null);
+          const k = path && path.length ? path[Math.min(seg, path.length - 1)] : -1;
+          const instruments = keyRows(tl)
+            .filter((r) => r.lane !== null)
+            .map((r) => ({
+              name: r.name,
+              hue: r.hue,
+              chroma: Array.from(tl.chromaTotal(r.lane)),
+              key: tl.keyOf(r.lane),
+            }));
+          setTonal({
+            songKey,
+            song: Array.from(tl.chromaTotal(null)),
+            nowKey: k >= 0 ? k : null,
+            instruments,
+          });
+        }
+        const kc = keyRef.current;
+        if (kc) {
+          const h = `${keyCanvasHeight(keyRows(tl).length)}px`;
+          if (kc.style.height !== h) kc.style.height = h;
+          fitCanvas(kc);
+          drawKeyProgression(kc, tl, viewRef.current.t0, viewRef.current.t1, fileTl ? now : null);
+        }
+        const cc = chromaRef.current;
+        if (cc) {
+          const h = `${chromaCanvasHeight()}px`;
+          if (cc.style.height !== h) cc.style.height = h;
+          fitCanvas(cc);
+          const lane = tonalLaneRef.current && tl.laneSegs.has(tonalLaneRef.current) ? tonalLaneRef.current : null;
+          drawChromagram(cc, tl, lane, viewRef.current.t0, viewRef.current.t1, fileTl ? now : null, songKeyRef.current);
+        }
+
         if (t - lastInfo > 500) {
           lastInfo = t;
           setPatternInfo((old) => {
@@ -749,16 +899,19 @@ export function FrequencyVisualizer() {
 
   /** Click on a timeline view in file mode seeks there. */
   const seekTimeline = (e: React.MouseEvent<HTMLCanvasElement>, kind: "activity" | "pattern") => {
+    // (key progression and chromagram share the activity graph's time window)
     const audio = audioRef.current;
     if (!fileModeRef.current || !audio || !(audio.duration > 0)) return;
     const rect = e.currentTarget.getBoundingClientRect();
-    const frac = (e.clientX - rect.left - LABEL_W) / (rect.width - LABEL_W);
+    if (draggedRef.current) return; // the pointer was dragging the history, not tapping
+    const lw = labelW();
+    const frac = (e.clientX - rect.left - lw) / (rect.width - lw);
     if (frac < 0) return;
     const v = viewRef.current;
     const t =
       kind === "activity"
         ? v.t0 + frac * (v.t1 - v.t0)
-        : (v.firstStep + Math.floor(frac * PATTERN_STEPS)) * v.stepSec;
+        : (v.firstStep + Math.floor(frac * v.steps)) * v.stepSec;
     audio.currentTime = Math.max(0, Math.min(audio.duration, t));
     viewBackRef.current = 0;
   };
@@ -766,8 +919,14 @@ export function FrequencyVisualizer() {
   return (
     <main className={styles.page}>
       <header className={styles.header}>
-        <h1>Audio frequency visualizer</h1>
-        <p>Load a music file or listen through your microphone to see which frequencies are present.</p>
+        <div>
+          <h1>Audio frequency visualizer</h1>
+          <p>Load a music file or listen through your microphone to see which frequencies are present.</p>
+        </div>
+        <button className={styles.themeBtn} onClick={toggleTheme} aria-label="Toggle light / dark theme">
+          <span className={styles.themeDark}>☀︎ Light</span>
+          <span className={styles.themeLight}>☾ Dark</span>
+        </button>
       </header>
 
       <section className={styles.controls}>
@@ -889,11 +1048,12 @@ export function FrequencyVisualizer() {
           {analysis && clustering && (
             <section className={styles.card}>
               <div className={styles.cardHead}>
-                <h2>Cleaned with k-means</h2>
+                <h2>Cleaned by clustering</h2>
                 <span className={styles.readout}>
                   <ClusterSummaryText c={clustering} />
                 </span>
               </div>
+              <MethodPicker method={method} onChange={setMethod} />
               <div className={styles.spectroWrap}>
                 <FreqAxis />
                 <canvas ref={cleanTrackRef} className={styles.track} onClick={seek} />
@@ -904,15 +1064,16 @@ export function FrequencyVisualizer() {
                 <span>{formatTime(analysis.duration)}</span>
               </div>
               <canvas ref={cleanSummaryRef} className={`${styles.spectrum} ${styles.gapTop}`} />
-              {labels && <MusicPanel clusters={clustering.clusters.filter((c) => c.kept)} labels={labels} />}
+              {labels && (
+                <MusicPanel clusters={clustering.clusters.filter((c) => c.kept)} labels={labels} songKey={tonal?.songKey ?? null} />
+              )}
               <p className={styles.hint}>
                 Each point is compared with nearby frequencies and the same moment in time, which strips broadband
-                hiss and clicks. 2-means on what stands out separates signal from noise; k-means on log-frequency
-                groups the signal into bands. The number of bands is automatic: k-means starts from the spectral
-                peaks, each k is scored by silhouette (how close frequencies are to their own band versus the nearest
-                other), and the largest k that stays well separated with centres ≥1 semitone apart wins. Bands are then
-                labelled: overtones (n× a note that rises and falls with it), instrument candidates by playable range
-                and timbre, and the key by correlating the note profile with the 24 major/minor key profiles.
+                hiss and clicks. 2-means on what stands out separates signal from noise; the chosen clustering method
+                groups the signal into frequency bands and decides how many there are. The default, a Gaussian
+                mixture with BIC, won the benchmark (docs/clustering-report.md) — switch methods above to A/B them on
+                your own audio. Bands are then labelled: overtones (n× a note that rises and falls with it), instrument
+                candidates by playable range and timbre, and each note&apos;s degree in the song&apos;s key.
               </p>
             </section>
           )}
@@ -939,8 +1100,8 @@ export function FrequencyVisualizer() {
         />
         <p className={styles.hint}>
           {fileMode
-            ? "Each row is an instrument, each cell a 16th-note step; lit cells are where it plays. Pages follow the playhead — scroll to browse, click to jump."
-            : "Each row is an instrument, each cell a 16th-note step. It keeps recording the whole session — scroll to look back. Space pauses / resumes the microphone."}
+            ? "Each row is an instrument, each cell a 16th-note step; lit cells are where it plays. Pages follow the playhead — swipe or drag sideways (Shift+scroll) to browse, click to jump."
+            : "Each row is an instrument, each cell a 16th-note step. It keeps recording the whole session — swipe or drag sideways (Shift+scroll) to look back. Space pauses / resumes the microphone."}
         </p>
       </section>
 
@@ -960,7 +1121,48 @@ export function FrequencyVisualizer() {
         />
         <p className={styles.hint}>
           How loud each instrument is over time (last {ACTIVITY_WINDOW} s). Drums are detected from sudden jumps in
-          their frequency band; instruments from the k-means clusters and their labels.
+          their frequency band; instruments from the frequency clusters and their labels.
+        </p>
+      </section>
+
+      <section className={styles.card}>
+        <div className={styles.cardHead}>
+          <h2>Key progression</h2>
+          <span className={styles.readout}>
+            {tonal?.songKey ? `song: ${tonal.songKey.name}` : "no pitched notes yet"}
+            {tonal?.nowKey != null ? ` · now: ${keyName24(tonal.nowKey)}` : ""}
+          </span>
+        </div>
+        <canvas ref={keyRef} className={styles.lanes} onClick={(e) => seekTimeline(e, "activity")} />
+        <p className={styles.hint}>
+          The key over time for the whole song and for each instrument (its own notes only). Colours follow the
+          circle of fifths, so related keys look alike; minor keys are darker. Each 0.5 s slice is scored against
+          all 24 major/minor keys and a Viterbi path keeps the key steady unless the music really moves.
+        </p>
+      </section>
+
+      <section className={styles.card}>
+        <div className={styles.cardHead}>
+          <h2>Tonality</h2>
+          <label className={styles.inlineSelect}>
+            <span>Chromagram of</span>
+            <select value={tonalLane ?? ""} onChange={(e) => setTonalLane(e.target.value || null)}>
+              <option value="">Whole song</option>
+              {tonal?.instruments.map((i) => (
+                <option key={i.name} value={i.name}>
+                  {i.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+        <canvas ref={chromaRef} className={styles.lanes} onClick={(e) => seekTimeline(e, "activity")} />
+        {tonal && <TonalProfiles tonal={tonal} />}
+        <p className={styles.hint}>
+          Chromagram: which of the 12 pitch classes sound at each moment (brighter = stronger); rows in the song&apos;s
+          key are tinted and numbered with their scale degree. Below, the overall pitch-class profile of the song
+          and of each instrument with its own best-fitting key — bars in the song&apos;s key are coloured, notes
+          outside it grey.
         </p>
       </section>
 
@@ -984,7 +1186,7 @@ export function FrequencyVisualizer() {
 
       <section className={styles.card}>
         <div className={styles.cardHead}>
-          <h2>Live spectrum — cleaned with k-means</h2>
+          <h2>Live spectrum — cleaned by clustering</h2>
           <span className={styles.readout}>
             {live ? (
               <>
@@ -995,12 +1197,17 @@ export function FrequencyVisualizer() {
             )}
           </span>
         </div>
+        <MethodPicker method={method} onChange={setMethod} />
         <canvas ref={liveCleanRef} className={styles.spectrum} />
         {live && (
-          <MusicPanel clusters={live.clustering.clusters.filter((c) => c.kept)} labels={live.labels} />
+          <MusicPanel
+            clusters={live.clustering.clusters.filter((c) => c.kept)}
+            labels={live.labels}
+            songKey={fileMode ? null : (tonal?.songKey ?? null)}
+          />
         )}
         <p className={styles.hint}>
-          Grey = raw average of the last few seconds; colour = only the frequency clusters k-means kept, with noise
+          Grey = raw average of the last few seconds; colour = only the frequency clusters that were kept, with noise
           and weak clusters cancelled. Shaded columns are the kept bands.
         </p>
       </section>
@@ -1055,18 +1262,104 @@ function labelName(n: MusicLabels["notes"][number]) {
   return n.harmonicOf !== null ? `overtone ×${n.harmonicNumber}` : (n.instruments[0] ?? "");
 }
 
+interface TonalInfo {
+  songKey: KeyEstimate | null;
+  song: number[];
+  /** Key index (0–23) at the playhead / now. */
+  nowKey: number | null;
+  instruments: { name: string; hue: number; chroma: number[]; key: KeyEstimate | null }[];
+}
+
+function keyName24(i: number) {
+  return `${PITCHES[i % 12]} ${i >= 12 ? "minor" : "major"}`;
+}
+
 function ClusterSummaryText({ c }: { c: Clustering }) {
   return (
     <>
-      auto k={c.chosenK} (silhouette {c.silhouette.toFixed(2)}) · kept {c.keep}/{c.k} bands ·{" "}
+      {c.chosenK} clusters (silhouette {c.silhouette.toFixed(2)}) · kept {c.keep}/{c.k} bands ·{" "}
       {Math.round(c.keptShare * 100)}% of energy
     </>
   );
 }
 
+/** Lets the user switch clustering method (in-app A/B). */
+function MethodPicker({ method, onChange }: { method: ClusterMethod; onChange: (m: ClusterMethod) => void }) {
+  return (
+    <label className={styles.inlineSelect}>
+      <span>Method</span>
+      <select value={method} onChange={(e) => onChange(e.target.value as ClusterMethod)}>
+        {METHODS.map((m) => (
+          <option key={m.id} value={m.id}>
+            {m.name}
+            {m.id === DEFAULT_METHOD ? " ★ best" : ""}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
+/** Pitch-class profile bars for the song and each instrument. */
+function TonalProfiles({ tonal }: { tonal: TonalInfo }) {
+  const song = tonal.songKey;
+  const items = [{ name: "Whole song", hue: 220, chroma: tonal.song, key: song }, ...tonal.instruments];
+  return (
+    <div className={styles.profiles}>
+      {items.map((it) => {
+        const max = Math.max(...it.chroma, 1e-9);
+        return (
+          <div key={it.name} className={styles.profile}>
+            <div className={styles.profileHead}>
+              <b>{it.name}</b>
+              <span
+                className={styles.keyBadge}
+                style={it.key ? { background: keyColor(it.key) } : undefined}
+                title={it.key ? `r = ${it.key.r.toFixed(2)} · runner-up ${it.key.runnerUp}` : "too few notes"}
+              >
+                {it.key ? keyShort(it.key) : "—"}
+              </span>
+            </div>
+            <div className={styles.bars}>
+              {it.chroma.map((v, pc) => {
+                const inKey = song ? degreeIn(pc, song).inKey : true;
+                return (
+                  <div key={pc} className={styles.barCol} title={`${PITCHES[pc]}: ${Math.round((v / max) * 100)}%`}>
+                    <div
+                      className={styles.bar}
+                      style={{
+                        height: `${Math.max(2, (v / max) * 100)}%`,
+                        background: inKey ? `hsl(${((pc * 7) % 12) * 30} 70% 50%)` : "var(--axis)",
+                        opacity: inKey ? 1 : 0.45,
+                      }}
+                    />
+                    <span>{PITCHES[pc]}</span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 /** Key, likely instruments, and a labelled list of the kept frequency clusters. */
-function MusicPanel({ clusters, labels }: { clusters: FreqCluster[]; labels: MusicLabels }) {
-  const { key, instruments, notes } = labels;
+function MusicPanel({
+  clusters,
+  labels,
+  songKey,
+}: {
+  clusters: FreqCluster[];
+  labels: MusicLabels;
+  /** Key from the tonal analysis (preferred); falls back to the cluster-based estimate. */
+  songKey: KeyEstimate | null;
+}) {
+  const { instruments, notes } = labels;
+  const key = songKey
+    ? { key: songKey.name, r: songKey.r, margin: songKey.margin, runnerUp: songKey.runnerUp }
+    : labels.key;
   const keyConfidence = !key ? null : key.r > 0.75 && key.margin > 0.05 ? "clear" : key.r > 0.5 ? "likely" : "weak";
   return (
     <div className={styles.music}>
@@ -1097,13 +1390,27 @@ function MusicPanel({ clusters, labels }: { clusters: FreqCluster[]; labels: Mus
       <ol className={styles.peaks}>
         {clusters.map((c, i) => {
           const n = notes[i];
+          const pc = pitchClassOf(c.hz);
+          const deg = songKey ? degreeIn(pc, songKey) : null;
+          const inKeys = keysContaining(pc)
+            .filter((k) => !k.minor)
+            .map(keyShort)
+            .join(", ");
           return (
-            <li key={i} title={n.instruments.join(", ")}>
+            <li
+              key={i}
+              title={`${n.instruments.join(", ")}\n${PITCHES[pc]} is in the major keys: ${inKeys} (and their relative minors)`}
+            >
               <i style={{ background: `hsl(${hueAt(logPos(c.hz))} 90% 58%)` }} />
               <b>{i + 1}</b> {formatPeakHz(c.hz)} <em>{noteName(c.hz)}</em>
               <span className={styles.tag}>
                 {n.harmonicOf !== null ? `overtone ×${n.harmonicNumber} of #${n.harmonicOf + 1}` : (n.instruments[0] ?? n.timbre)}
               </span>
+              {deg && (
+                <span className={deg.inKey ? styles.degree : styles.degreeOut}>
+                  {deg.inKey ? `${deg.roman}` : "out of key"}
+                </span>
+              )}
               <small>{Math.round(c.share * 100)}%</small>
             </li>
           );

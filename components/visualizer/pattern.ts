@@ -10,11 +10,19 @@
  *    instrument of their fundamental).
  *  - Tempo: autocorrelation of the spectral-flux onset curve, 70–180 BPM.
  *    One step = one 16th note.
+ *  - Tonality: every frame's notes are folded into 12 pitch classes, summed per
+ *    SEG-second segment, for the whole mix and per instrument (using that
+ *    instrument's cluster bands). Key paths come from tonal.ts.
  */
 
 import { logPos, ROWS, type Analysis } from "./analyze";
 import type { Clustering, FreqCluster } from "./cluster";
 import type { MusicLabels } from "./music";
+import { palette } from "./theme";
+import { accumulateChroma, estimateKey, keyPath } from "./tonal";
+
+/** Length of one tonal segment, seconds. */
+export const SEG = 0.5;
 
 export type LaneKind = "drum" | "tonal";
 
@@ -93,8 +101,17 @@ export class Timeline {
   flux: number[] = [];
   lanes = new Map<string, Lane>();
   bpm = 120;
+  /** Pitch-class energy per SEG segment: whole mix, and per instrument lane. */
+  segs: Float64Array[] = [];
+  laneSegs = new Map<string, Float64Array[]>();
   private prevDrum = DRUMS.map((d) => [...d.bands, ...(d.minus ?? [])].map(() => 0));
   private prevFrame: Float32Array | null = null;
+  private rowMap: { bands: LaneBand[] | null; rowToLane: Int16Array; names: string[] } = {
+    bands: null,
+    rowToLane: new Int16Array(0),
+    names: [],
+  };
+  private pathCache = new Map<string, { n: number; path: Int16Array }>();
 
   /** @param dbRange decibels spanned by the 0..1 frame values (file analysis 65, live analyser 80). */
   constructor(private dbRange = 65) {}
@@ -103,8 +120,12 @@ export class Timeline {
     return this.times.length ? this.times[this.times.length - 1] : 0;
   }
 
-  /** Adds one spectrum frame (ROWS values, 0..1) and the tonal lane levels at that moment. */
-  addFrame(time: number, frame: ArrayLike<number>, tonal: TonalLevel[]) {
+  /**
+   * Adds one spectrum frame (ROWS values, 0..1) and the tonal lane levels at
+   * that moment. `bands` (optional) lets per-instrument pitch classes be collected.
+   */
+  addFrame(time: number, frame: ArrayLike<number>, tonal: TonalLevel[], bands?: LaneBand[]) {
+    this.addChroma(time, frame, bands);
     const idx = this.times.length;
     this.times.push(time);
 
@@ -144,6 +165,59 @@ export class Timeline {
     });
     for (const t of tonal) put(t.name, "tonal", hueOfHz(t.hz), t.hz, Math.max(0, t.level));
     for (const lane of this.lanes.values()) if (!touched.has(lane.name)) lane.values.push(0);
+  }
+
+  private addChroma(time: number, frame: ArrayLike<number>, bands?: LaneBand[]) {
+    const si = Math.max(0, Math.floor(time / SEG));
+    while (this.segs.length <= si) this.segs.push(new Float64Array(12));
+    let lanes: { rowToLane: Int16Array; chroma: Float64Array[] } | undefined;
+    if (bands && bands.length) {
+      if (this.rowMap.bands !== bands) {
+        const names = [...new Set(bands.map((b) => b.name))];
+        const rowToLane = new Int16Array(frame.length).fill(-1);
+        for (const b of bands) for (let r = b.rowLo; r <= Math.min(frame.length - 1, b.rowHi); r++) rowToLane[r] = names.indexOf(b.name);
+        this.rowMap = { bands, rowToLane, names };
+      }
+      const chroma = this.rowMap.names.map((n) => {
+        let arr = this.laneSegs.get(n);
+        if (!arr) {
+          arr = [];
+          this.laneSegs.set(n, arr);
+        }
+        while (arr.length <= si) arr.push(new Float64Array(12));
+        return arr[si];
+      });
+      lanes = { rowToLane: this.rowMap.rowToLane, chroma };
+    }
+    accumulateChroma(frame, this.segs[si], lanes);
+  }
+
+  /** Key per segment (Viterbi path) for the whole mix (name = null) or one instrument; −1 = no notes. */
+  keyPathFor(name: string | null) {
+    const segs = name === null ? this.segs : this.laneSegs.get(name);
+    if (!segs) return null;
+    const id = name ?? "\u0000song";
+    const hit = this.pathCache.get(id);
+    if (hit && hit.n === segs.length) return hit.path;
+    // Instruments play fewer notes than the whole mix, so look at a wider window.
+    const path = keyPath(segs, name === null ? 5 : 7);
+    this.pathCache.set(id, { n: segs.length, path });
+    return path;
+  }
+
+  /** Total pitch-class energy between two times (whole track by default). */
+  chromaTotal(name: string | null, t0 = 0, t1 = Infinity) {
+    const segs = name === null ? this.segs : (this.laneSegs.get(name) ?? []);
+    const out = new Float64Array(12);
+    const a = Math.max(0, Math.floor(t0 / SEG));
+    const b = Math.min(segs.length - 1, Math.floor(t1 / SEG));
+    for (let i = a; i <= b; i++) for (let p = 0; p < 12; p++) out[p] += segs[i][p];
+    return out;
+  }
+
+  /** Overall key of the mix or of one instrument. */
+  keyOf(name: string | null) {
+    return estimateKey(this.chromaTotal(name));
   }
 
   /** Re-estimates tempo from the last `windowSec` seconds (keeps the old value if unclear). */
@@ -268,13 +342,14 @@ export function buildFileTimeline(a: Analysis, c: Clustering, labels: MusicLabel
   const offset = (a.windowSec ?? 0) * 0.8;
   for (let f = 0; f < a.frames; f++) {
     const tonal = kept.map((cl, i) => ({ name: bands[i].name, hz: bands[i].hz, level: cl.envelope[f] }));
-    tl.addFrame(f * frameSec + offset, a.data.subarray(f * a.rows, (f + 1) * a.rows), tonal);
+    tl.addFrame(f * frameSec + offset, a.data.subarray(f * a.rows, (f + 1) * a.rows), tonal, bands);
   }
   tl.updateBpm();
   return tl;
 }
 
-export const LABEL_W = 120;
+/** Width of the row-label column (CSS px): narrower on phones so the plot keeps its room. */
+export const labelW = () => (typeof document !== "undefined" && document.documentElement.clientWidth < 560 ? 84 : 120);
 const ROW_H = 26;
 const HEAD_H = 20;
 
@@ -282,18 +357,19 @@ export function laneCanvasHeight(lanes: number) {
   return HEAD_H + Math.max(1, lanes) * ROW_H + 4;
 }
 
-function laneLabel(g: CanvasRenderingContext2D, lane: Lane, y: number, h: number, dpr: number) {
-  g.fillStyle = "#1b1f27";
+export function laneLabel(g: CanvasRenderingContext2D, lane: { name: string; hue: number }, y: number, h: number, dpr: number) {
+  const pal = palette();
+  g.fillStyle = pal.labelBg;
   g.beginPath();
-  g.roundRect(2 * dpr, y + 2 * dpr, (LABEL_W - 10) * dpr, h - 4 * dpr, 4 * dpr);
+  g.roundRect(2 * dpr, y + 2 * dpr, (labelW() - 10) * dpr, h - 4 * dpr, 4 * dpr);
   g.fill();
   g.fillStyle = `hsl(${lane.hue} 85% 55%)`;
   g.fillRect(2 * dpr, y + 2 * dpr, 4 * dpr, h - 4 * dpr);
-  g.fillStyle = "#d6dbe4";
+  g.fillStyle = pal.textStrong;
   g.font = `${11 * dpr}px system-ui, sans-serif`;
   g.textAlign = "left";
   g.textBaseline = "middle";
-  g.fillText(lane.name, 12 * dpr, y + h / 2, (LABEL_W - 24) * dpr);
+  g.fillText(lane.name, 12 * dpr, y + h / 2, (labelW() - 24) * dpr);
 }
 
 /** Continuous lane graph: one row per instrument, filled with its activity over [t0, t1]. */
@@ -304,9 +380,10 @@ export function drawActivity(canvas: HTMLCanvasElement, tl: Timeline, t0: number
   const lanes = tl.ordered();
   const head = HEAD_H * dpr;
   const rowH = ROW_H * dpr;
-  const x0 = LABEL_W * dpr;
+  const x0 = labelW() * dpr;
   const plotW = W - x0;
   const span = t1 - t0;
+  const pal = palette();
   g.clearRect(0, 0, W, canvas.height);
 
   // Time grid.
@@ -316,16 +393,16 @@ export function drawActivity(canvas: HTMLCanvasElement, tl: Timeline, t0: number
   const stepT = span > 40 ? 10 : 5;
   for (let t = Math.max(0, Math.ceil(t0 / stepT) * stepT); t <= t1; t += stepT) {
     const x = x0 + ((t - t0) / span) * plotW;
-    g.fillStyle = "rgba(255,255,255,0.06)";
+    g.fillStyle = pal.grid;
     g.fillRect(Math.round(x), head, dpr, canvas.height - head);
-    g.fillStyle = "#7c8496";
+    g.fillStyle = pal.axis;
     g.fillText(`${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, "0")}`, x, 3 * dpr);
   }
 
   const colW = Math.max(1, Math.round(2 * dpr));
   lanes.forEach((lane, li) => {
     const y = head + li * rowH;
-    g.fillStyle = li % 2 ? "rgba(255,255,255,0.015)" : "rgba(255,255,255,0.035)";
+    g.fillStyle = li % 2 ? pal.stripeB : pal.stripeA;
     g.fillRect(x0, y, plotW, rowH);
     laneLabel(g, lane, y, rowH, dpr);
     for (let x = 0; x < plotW; x += colW) {
@@ -335,14 +412,14 @@ export function drawActivity(canvas: HTMLCanvasElement, tl: Timeline, t0: number
       const v = tl.level(lane, ta, tb);
       if (v < 0.03) continue;
       const h = v * (rowH - 4 * dpr);
-      g.fillStyle = `hsl(${lane.hue} 85% ${38 + v * 25}%)`;
+      g.fillStyle = `hsl(${lane.hue} 85% ${pal.fillL + v * pal.fillRange}%)`;
       g.fillRect(x0 + x, y + rowH - 2 * dpr - h, colW, h);
     }
   });
 
   if (playhead !== null && playhead >= t0 && playhead <= t1) {
     const x = x0 + ((playhead - t0) / span) * plotW;
-    g.fillStyle = "#ffffff";
+    g.fillStyle = pal.playhead;
     g.fillRect(Math.round(x), head, 1.5 * dpr, canvas.height - head);
   }
 }
@@ -361,10 +438,11 @@ export function drawPattern(
   const lanes = tl.ordered();
   const head = HEAD_H * dpr;
   const rowH = ROW_H * dpr;
-  const x0 = LABEL_W * dpr;
+  const x0 = labelW() * dpr;
   const cellW = (W - x0) / steps;
   const stepSec = 60 / tl.bpm / 4;
   const pad = Math.max(1, 1.5 * dpr);
+  const pal = palette();
   g.clearRect(0, 0, W, canvas.height);
 
   // Bar / beat header.
@@ -374,10 +452,10 @@ export function drawPattern(
   for (let i = 0; i < steps; i++) {
     const s = firstStep + i;
     if (s % 16 === 0) {
-      g.fillStyle = "#c9ced8";
+      g.fillStyle = pal.text;
       g.fillText(String(s / 16 + 1), x0 + i * cellW + 3 * dpr, 4 * dpr);
     } else if (s % 4 === 0) {
-      g.fillStyle = "#59606e";
+      g.fillStyle = pal.axis;
       g.fillRect(x0 + i * cellW, 12 * dpr, dpr, 5 * dpr);
     }
   }
@@ -394,10 +472,10 @@ export function drawPattern(
       const v = known ? tl.level(lane, t0, t0 + stepSec) : 0;
       const hit = v >= Timeline.hitThreshold(lane);
       if (hit) {
-        g.fillStyle = `hsl(${lane.hue} 85% ${40 + v * 22}%)`;
+        g.fillStyle = `hsl(${lane.hue} 85% ${pal.fillL + v * pal.fillRange}%)`;
       } else {
         // Alternate shading every 4 steps (one beat), dimmer where nothing is recorded yet.
-        g.fillStyle = !known ? "#14171d" : beatGroup ? "#2a2e37" : "#363b46";
+        g.fillStyle = !known ? pal.cellEmpty : beatGroup ? pal.cellB : pal.cellA;
       }
       g.beginPath();
       g.roundRect(x + pad, y + pad, cellW - 2 * pad, rowH - 2 * pad, 3 * dpr);
@@ -411,7 +489,7 @@ export function drawPattern(
 
   if (currentStep !== null && currentStep >= firstStep && currentStep < firstStep + steps) {
     const x = x0 + (currentStep - firstStep) * cellW;
-    g.strokeStyle = "rgba(255,255,255,0.85)";
+    g.strokeStyle = pal.playhead;
     g.lineWidth = 1.5 * dpr;
     g.strokeRect(x + pad / 2, head - 2 * dpr, cellW - pad, lanes.length * rowH + 2 * dpr);
   }
