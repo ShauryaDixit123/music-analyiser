@@ -7,7 +7,8 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "bench": "tsc -p tsconfig.bench.json && node .bench/scripts/bench/clustering.js"
+    "bench": "tsc -p tsconfig.bench.json && node .bench/scripts/bench/clustering.js",
+    "dev:https": "next dev --experimental-https"
   },
   "dependencies": {
     "next": "16.5.0",

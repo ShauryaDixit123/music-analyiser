@@ -80,8 +80,8 @@ const LIGHT: Palette = {
 };
 
 export function currentTheme(): Theme {
-  if (typeof document === "undefined") return "dark";
-  return document.documentElement.dataset.theme === "light" ? "light" : "dark";
+  if (typeof document === "undefined") return "light";
+  return document.documentElement.dataset.theme === "dark" ? "dark" : "light";
 }
 
 export function palette(): Palette {
@@ -90,7 +90,7 @@ export function palette(): Palette {
 
 const STORAGE_KEY = "visualizer-theme";
 
-/** Saved choice, else the system preference. */
+/** Saved choice, else light (the default theme). */
 export function initialTheme(): Theme {
   try {
     const saved = localStorage.getItem(STORAGE_KEY);
@@ -98,7 +98,7 @@ export function initialTheme(): Theme {
   } catch {
     /* storage unavailable */
   }
-  return window.matchMedia?.("(prefers-color-scheme: light)").matches ? "light" : "dark";
+  return "light";
 }
 
 export function applyTheme(theme: Theme) {
@@ -115,4 +115,4 @@ export function applyTheme(theme: Theme) {
 }
 
 /** Inline script for <head>: sets data-theme before first paint (no flash). */
-export const THEME_BOOT_SCRIPT = `try{var t=localStorage.getItem("${STORAGE_KEY}");if(t!=="light"&&t!=="dark")t=matchMedia("(prefers-color-scheme: light)").matches?"light":"dark";document.documentElement.dataset.theme=t}catch(e){}`;
+export const THEME_BOOT_SCRIPT = `try{var t=localStorage.getItem("${STORAGE_KEY}");if(t!=="light"&&t!=="dark")t="light";document.documentElement.dataset.theme=t}catch(e){}`;

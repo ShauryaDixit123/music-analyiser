@@ -357,7 +357,8 @@ export function FrequencyVisualizer() {
       ctxRef.current = ctx;
       analyserRef.current = analyser;
     }
-    if (ctxRef.current.state === "suspended") void ctxRef.current.resume();
+    // iOS Safari can also leave it "interrupted" (calls, other apps' audio).
+    if ((ctxRef.current.state as string) !== "running") void ctxRef.current.resume().catch(() => {});
     return { ctx: ctxRef.current, analyser: analyserRef.current! };
   }, []);
 
@@ -439,6 +440,16 @@ export function FrequencyVisualizer() {
 
   const startMic = useCallback(async () => {
     setError(null);
+    // Browsers only offer the microphone on https:// or localhost. Opened over plain
+    // http from another device (a phone on http://192.168.x.x), it simply isn't there.
+    if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+      setError(
+        `The microphone needs a secure page. You opened ${location.origin} over plain http, so this browser ` +
+          "hides the microphone. Open the app over https:// (run `npm run dev:https` and use the https address) " +
+          "or on this computer at http://localhost. Uploading a file works either way.",
+      );
+      return;
+    }
     try {
       const { ctx, analyser } = ensureGraph();
       audioRef.current?.pause();
@@ -476,6 +487,26 @@ export function FrequencyVisualizer() {
     setSource(null);
     setPeak(null);
   }, [stopMic]);
+
+  // iOS Safari: the audio engine only starts (or restarts after an interruption such as a
+  // call, Siri or another app's audio) inside a user gesture, so resume it on every tap.
+  useEffect(() => {
+    const wake = () => {
+      const ctx = ctxRef.current;
+      if (ctx && (ctx.state as string) !== "running") void ctx.resume().catch(() => {});
+    };
+    const opts = { capture: true, passive: true } as const;
+    window.addEventListener("pointerdown", wake, opts);
+    window.addEventListener("touchend", wake, opts);
+    window.addEventListener("keydown", wake, opts);
+    document.addEventListener("visibilitychange", wake);
+    return () => {
+      window.removeEventListener("pointerdown", wake, opts);
+      window.removeEventListener("touchend", wake, opts);
+      window.removeEventListener("keydown", wake, opts);
+      document.removeEventListener("visibilitychange", wake);
+    };
+  }, []);
 
   // Space bar: pause / play the microphone, or the loaded file.
   useEffect(() => {
@@ -985,6 +1016,13 @@ export function FrequencyVisualizer() {
         ref={audioRef}
         src={fileUrl ?? undefined}
         controls
+        playsInline
+        // iOS keeps the audio engine suspended until a tap; the play button is one.
+        onPlay={() => {
+          const ctx = ctxRef.current;
+          if (ctx && (ctx.state as string) !== "running") void ctx.resume().catch(() => {});
+          if (fileUrl && source !== "file") setSource("file");
+        }}
         className={styles.audio}
         style={{ display: fileUrl && fileMode ? "block" : "none" }}
       />
